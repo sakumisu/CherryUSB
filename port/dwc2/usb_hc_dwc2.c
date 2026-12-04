@@ -15,7 +15,6 @@
 #define USB_OTG_HC(i)   ((DWC2_HostChannelTypeDef *)(bus->hcd.reg_base + USB_OTG_HOST_CHANNEL_BASE + ((i)*USB_OTG_HOST_CHANNEL_SIZE)))
 
 struct dwc2_chan {
-    usb_dlist_t list;
     uint16_t start_frame;
     bool start_frame_valid;
     uint8_t ep0_state;
@@ -31,7 +30,9 @@ struct dwc2_chan {
     uint16_t ssplit_frame;
     usb_osal_sem_t waitsem;
     struct usbh_urb *urb;
+    usb_dlist_t urb_list;
     uint32_t iso_frame_idx;
+    bool iso_active;
 };
 
 struct dwc2_hcd {
@@ -41,7 +42,8 @@ struct dwc2_hcd {
     struct dwc2_hw_params hw_params;
     struct dwc2_user_params user_params;
     usb_dlist_t intr_list;
-    uint16_t intr_frame;
+    usb_dlist_t iso_list;
+    uint16_t sof_frame;
     struct dwc2_chan chan_pool[16];
 } g_dwc2_hcd[CONFIG_USBHOST_MAX_BUS];
 
@@ -311,8 +313,9 @@ static void dwc2_chan_init(struct usbh_bus *bus,
     dwc2_chan_splt_init(bus, ch_num);
 }
 
-static uint32_t dwc2_intr_xfer_time_us(struct usbh_bus *bus, struct dwc2_chan *chan, uint32_t size, uint16_t num_packets)
+static uint32_t dwc2_periodic_xfer_time_us(struct usbh_bus *bus, uint8_t ch_num, uint32_t size, uint16_t num_packets)
 {
+    struct dwc2_chan *chan = &g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[ch_num];
     uint32_t fifo_words;
     uint32_t bits;
     uint32_t xfer_us;
@@ -320,7 +323,7 @@ static uint32_t dwc2_intr_xfer_time_us(struct usbh_bus *bus, struct dwc2_chan *c
     fifo_words = g_dwc2_hcd[bus->hcd.hcd_id].user_params.host_perio_tx_fifo_size;
     fifo_words -= MIN(fifo_words, USB_OTG_HOST->HPTXSTS & USB_OTG_HPTXSTS_PTXFSAVL);
     size += fifo_words * 4U;
-    /* Worst-case bit stuffing, plus token/data/handshake and host overhead. */
+    /* Conservative periodic transfer estimate, including bit stuffing and protocol overhead. */
     bits = (size * 56U + 5U) / 6U;
     if (chan->urb->hport->speed == USB_SPEED_HIGH || chan->do_ssplit) {
         xfer_us = num_packets + (bits * 21U + 9999U) / 10000U;
@@ -346,8 +349,10 @@ static inline void dwc2_chan_transfer(struct usbh_bus *bus, uint8_t ch_num, uint
     size_t flags;
 
     chan = &g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[ch_num];
-    if (USB_GET_ENDPOINT_TYPE(chan->urb->ep->bmAttributes) == USB_ENDPOINT_TYPE_INTERRUPT && !chan->do_csplit) {
-        xfer_us = dwc2_intr_xfer_time_us(bus, chan, size, num_packets);
+    if ((USB_GET_ENDPOINT_TYPE(chan->urb->ep->bmAttributes) == USB_ENDPOINT_TYPE_INTERRUPT ||
+         USB_GET_ENDPOINT_TYPE(chan->urb->ep->bmAttributes) == USB_ENDPOINT_TYPE_ISOCHRONOUS) &&
+        !chan->do_csplit) {
+        xfer_us = dwc2_periodic_xfer_time_us(bus, ch_num, size, num_packets);
         frame_us = chan->urb->hport->speed == USB_SPEED_HIGH || chan->do_ssplit ? 125U : 1000U;
     }
 
@@ -374,8 +379,7 @@ static inline void dwc2_chan_transfer(struct usbh_bus *bus, uint8_t ch_num, uint
         }
         is_oddframe = frame_number & 0x01U;
         /* Base the next interval on the selected wire frame, including deferral. */
-        chan->start_frame = (chan->start_frame +
-                             ((frame_number - g_dwc2_hcd[bus->hcd.hcd_id].intr_frame) & 0x3FFFU)) & 0x3FFFU;
+        chan->start_frame = (chan->start_frame + ((frame_number - g_dwc2_hcd[bus->hcd.hcd_id].sof_frame) & 0x3FFFU)) & 0x3FFFU;
     }
 
     /* Set host channel enable */
@@ -529,6 +533,7 @@ static int dwc2_chan_alloc(struct usbh_bus *bus)
     for (chidx = 0; chidx < g_dwc2_hcd[bus->hcd.hcd_id].hw_params.host_channels; chidx++) {
         if (!g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[chidx].inuse) {
             g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[chidx].inuse = true;
+            usb_dlist_init(&g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[chidx].urb_list);
             usb_osal_leave_critical_section(flags);
 
             g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[chidx].do_ssplit = 0;
@@ -700,21 +705,9 @@ static void dwc2_bulk_intr_urb_init(struct usbh_bus *bus, uint8_t chidx, struct 
     dwc2_chan_transfer(bus, chidx, urb->ep->bEndpointAddress, buffer, chan->xferlen, chan->num_packets, urb->data_toggle == 0 ? HC_PID_DATA0 : HC_PID_DATA1);
 }
 
-#if 0
-static void dwc2_iso_urb_init(struct usbh_bus *bus, uint8_t chidx, struct usbh_urb *urb, struct usbh_iso_frame_packet *iso_packet)
+static void dwc2_intr_urb_enqueue(struct usbh_bus *bus, uint8_t ch_num, struct usbh_urb *urb)
 {
-    struct dwc2_chan *chan;
-
-    chan = &g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[chidx];
-
-    chan->num_packets = dwc2_calculate_packet_num(iso_packet->transfer_buffer_length, urb->ep->bEndpointAddress, USB_GET_MAXPACKETSIZE(urb->ep->wMaxPacketSize), &chan->xferlen);
-    dwc2_chan_init(bus, chidx, urb->hport->dev_addr, urb->ep->bEndpointAddress, USB_ENDPOINT_TYPE_ISOCHRONOUS, USB_GET_MAXPACKETSIZE(urb->ep->wMaxPacketSize), urb->hport->speed);
-    dwc2_chan_transfer(bus, chidx, urb->ep->bEndpointAddress, iso_packet->transfer_buffer, chan->xferlen, chan->num_packets, HC_PID_DATA0);
-}
-#endif
-
-static void dwc2_intr_urb_enqueue(struct usbh_bus *bus, struct dwc2_chan *chan)
-{
+    struct dwc2_chan *chan = &g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[ch_num];
     size_t flags;
     uint16_t frame;
     uint16_t next_frame;
@@ -735,12 +728,23 @@ static void dwc2_intr_urb_enqueue(struct usbh_bus *bus, struct dwc2_chan *chan)
     }
     chan->start_frame = next_frame & 0x3FFFU;
     chan->start_frame_valid = true;
-    if (usb_dlist_isempty(&g_dwc2_hcd[bus->hcd.hcd_id].intr_list)) {
+    if (!(USB_OTG_GLB->GINTMSK & USB_OTG_GINTMSK_SOFM)) {
         USB_OTG_GLB->GINTSTS = USB_OTG_GINTSTS_SOF;
     }
-    usb_dlist_insert_before(&g_dwc2_hcd[bus->hcd.hcd_id].intr_list, &chan->list);
+    usb_dlist_insert_before(&g_dwc2_hcd[bus->hcd.hcd_id].intr_list, &urb->list);
     USB_OTG_GLB->GINTMSK |= USB_OTG_GINTMSK_SOFM;
     usb_osal_leave_critical_section(flags);
+}
+
+static void dwc2_sof_disable_if_idle(struct usbh_bus *bus)
+{
+    if (!usb_dlist_isempty(&g_dwc2_hcd[bus->hcd.hcd_id].intr_list)) {
+        return;
+    }
+    if (!usb_dlist_isempty(&g_dwc2_hcd[bus->hcd.hcd_id].iso_list)) {
+        return;
+    }
+    USB_OTG_GLB->GINTMSK &= ~USB_OTG_GINTMSK_SOFM;
 }
 
 static void dwc2_urb_waitup(struct usbh_urb *urb)
@@ -778,6 +782,7 @@ int usb_hc_init(struct usbh_bus *bus)
 
     memset(&g_dwc2_hcd[bus->hcd.hcd_id], 0, sizeof(struct dwc2_hcd));
     usb_dlist_init(&g_dwc2_hcd[bus->hcd.hcd_id].intr_list);
+    usb_dlist_init(&g_dwc2_hcd[bus->hcd.hcd_id].iso_list);
 
     usb_hc_low_level_init(bus);
 
@@ -800,7 +805,6 @@ int usb_hc_init(struct usbh_bus *bus)
     }
 
     for (uint8_t chidx = 0; chidx < g_dwc2_hcd[bus->hcd.hcd_id].hw_params.host_channels; chidx++) {
-        usb_dlist_init(&g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[chidx].list);
         g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[chidx].waitsem = usb_osal_sem_create(0);
         USB_ASSERT(g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[chidx].waitsem != NULL);
     }
@@ -1084,6 +1088,16 @@ int usbh_submit_urb(struct usbh_urb *urb)
         return -USB_ERR_INVAL;
     }
 
+    if (USB_GET_ENDPOINT_TYPE(urb->ep->bmAttributes) == USB_ENDPOINT_TYPE_ISOCHRONOUS) {
+#ifndef CONFIG_USB_DWC2_ISO
+        return -USB_ERR_NOTSUPP;
+#else
+        if (urb->hport->speed != USB_SPEED_HIGH && usbh_get_port_speed(urb->hport->bus, 0) == USB_SPEED_HIGH) {
+            return -USB_ERR_NOTSUPP;
+        }
+#endif
+    }
+
     /* dma addr must be aligned 4 bytes */
     USB_ASSERT_MSG(!((uintptr_t)urb->setup % 4) && !((uintptr_t)urb->transfer_buffer % 4),
                    "urb->setup or urb->transfer_buffer is not aligned 4 bytes");
@@ -1102,10 +1116,11 @@ int usbh_submit_urb(struct usbh_urb *urb)
         }
     } else {
         /* Check if intr and iso pipe tx fifo is overflow */
-        if (((USB_GET_ENDPOINT_TYPE(urb->ep->bmAttributes) == USB_ENDPOINT_TYPE_ISOCHRONOUS) ||
-             (USB_GET_ENDPOINT_TYPE(urb->ep->bmAttributes) == USB_ENDPOINT_TYPE_INTERRUPT)) &&
-            USB_GET_MAXPACKETSIZE(urb->ep->wMaxPacketSize) > (g_dwc2_hcd[bus->hcd.hcd_id].user_params.host_perio_tx_fifo_size * 4)) {
-            return -USB_ERR_RANGE;
+        if ((USB_GET_ENDPOINT_TYPE(urb->ep->bmAttributes) == USB_ENDPOINT_TYPE_ISOCHRONOUS) ||
+            (USB_GET_ENDPOINT_TYPE(urb->ep->bmAttributes) == USB_ENDPOINT_TYPE_INTERRUPT)) {
+            if (USB_GET_MAXPACKETSIZE(urb->ep->wMaxPacketSize) > (g_dwc2_hcd[bus->hcd.hcd_id].user_params.host_perio_tx_fifo_size * 4)) {
+                return -USB_ERR_RANGE;
+            }
         } else {
             /* Check if control and bulk pipe tx fifo is overflow */
             if (USB_GET_MAXPACKETSIZE(urb->ep->wMaxPacketSize) > (g_dwc2_hcd[bus->hcd.hcd_id].user_params.host_nperio_tx_fifo_size * 4)) {
@@ -1125,30 +1140,40 @@ int usbh_submit_urb(struct usbh_urb *urb)
         return -USB_ERR_BUSY;
     }
 
-    chidx = dwc2_chan_alloc(bus);
-    if (chidx == -1) {
-        usb_osal_leave_critical_section(flags);
-        return -USB_ERR_NOMEM;
+    chan = NULL;
+    if (!chan) {
+        chidx = dwc2_chan_alloc(bus);
+        if (chidx == -1) {
+            usb_osal_leave_critical_section(flags);
+            return -USB_ERR_NOMEM;
+        }
+        chan = &g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[chidx];
+        chan->chidx = chidx;
+    } else {
+        chidx = chan->chidx;
     }
 
-    chan = &g_dwc2_hcd[bus->hcd.hcd_id].chan_pool[chidx];
-    chan->chidx = chidx;
+    usb_dlist_init(&urb->list);
+    urb->hcpriv = chan;
+    urb->errorcode = -USB_ERR_BUSY;
+    urb->actual_length = 0;
+
+#ifdef CONFIG_USB_DWC2_ISO
+    if (chan->urb) {
+        usb_dlist_insert_before(&chan->urb_list, &urb->list);
+        usb_osal_leave_critical_section(flags);
+        return 0;
+    }
+#endif
     chan->urb = urb;
     chan->is_timeout = false;
     chan->do_ssplit = 0;
     chan->do_csplit = 0;
-
-    if (urb->hport->speed != USB_SPEED_HIGH &&
-        usbh_get_port_speed(bus, 0) == USB_SPEED_HIGH) {
+    if (urb->hport->speed != USB_SPEED_HIGH && usbh_get_port_speed(bus, 0) == USB_SPEED_HIGH) {
         chan->do_ssplit = 1;
-        chan->do_csplit = 0;
         chan->hub_port = urb->hport->port;
         chan->hub_addr = urb->hport->parent->hub_addr;
     }
-
-    urb->hcpriv = chan;
-    urb->errorcode = -USB_ERR_BUSY;
-    urb->actual_length = 0;
 
     timeout = urb->timeout;
 
@@ -1176,11 +1201,13 @@ int usbh_submit_urb(struct usbh_urb *urb)
             dwc2_bulk_intr_urb_init(bus, chidx, urb, urb->transfer_buffer, urb->transfer_buffer_length);
             break;
         case USB_ENDPOINT_TYPE_INTERRUPT:
-            dwc2_intr_urb_enqueue(bus, chan);
+            dwc2_intr_urb_enqueue(bus, chidx, urb);
             break;
         case USB_ENDPOINT_TYPE_ISOCHRONOUS:
-            USB_ASSERT_MSG(0, "Do not support iso transfer");
-            break;
+#ifdef CONFIG_USB_DWC2_ISO
+            dwc2_iso_urb_enqueue(bus, chidx, urb);
+#endif
+            return 0;
         default:
             break;
     }
@@ -1221,11 +1248,9 @@ int usbh_kill_urb(struct usbh_urb *urb)
 
     /* URB is not completed yet */
     if (urb->errorcode == -USB_ERR_BUSY) {
-        if (!usb_dlist_isempty(&chan->list)) {
-            usb_dlist_remove(&chan->list);
-            if (usb_dlist_isempty(&g_dwc2_hcd[bus->hcd.hcd_id].intr_list)) {
-                USB_OTG_GLB->GINTMSK &= ~USB_OTG_GINTMSK_SOFM;
-            }
+        if (!usb_dlist_isempty(&urb->list)) {
+            usb_dlist_remove(&urb->list);
+            dwc2_sof_disable_if_idle(bus);
         } else {
             dwc2_halt(bus, chan->chidx);
         }
@@ -1297,11 +1322,10 @@ static void dwc2_inchan_irq_handler(struct usbh_bus *bus, uint8_t ch_num)
                     urb->errorcode = 0;
                     dwc2_urb_waitup(urb);
                 }
-            } else if (USB_GET_ENDPOINT_TYPE(urb->ep->bmAttributes) == USB_ENDPOINT_TYPE_ISOCHRONOUS) {
             } else {
                 if (USB_GET_ENDPOINT_TYPE(chan->urb->ep->bmAttributes) == USB_ENDPOINT_TYPE_INTERRUPT && urb->transfer_buffer_length > 0 &&
                     count > 0 && (count % USB_GET_MAXPACKETSIZE(urb->ep->wMaxPacketSize)) == 0) {
-                    dwc2_intr_urb_enqueue(bus, chan);
+                    dwc2_intr_urb_enqueue(bus, ch_num, urb);
                 } else if (chan->do_ssplit && urb->transfer_buffer_length > 0 && (count == USB_GET_MAXPACKETSIZE(urb->ep->wMaxPacketSize))) {
                     dwc2_bulk_intr_urb_init(bus, ch_num, urb, urb->transfer_buffer + urb->actual_length, urb->transfer_buffer_length);
                 } else {
@@ -1329,7 +1353,7 @@ static void dwc2_inchan_irq_handler(struct usbh_bus *bus, uint8_t ch_num)
             if (USB_GET_ENDPOINT_TYPE(urb->ep->bmAttributes) == USB_ENDPOINT_TYPE_INTERRUPT) {
                 /* A missed periodic slot must not terminate interrupt polling. */
                 chan->do_csplit = 0;
-                dwc2_intr_urb_enqueue(bus, chan);
+                dwc2_intr_urb_enqueue(bus, ch_num, urb);
             } else {
                 urb->errorcode = -USB_ERR_IO;
                 dwc2_urb_waitup(urb);
@@ -1366,7 +1390,7 @@ static void dwc2_inchan_irq_handler(struct usbh_bus *bus, uint8_t ch_num)
                     dwc2_bulk_intr_urb_init(bus, ch_num, urb, urb->transfer_buffer + urb->actual_length, urb->transfer_buffer_length);
                     break;
                 case USB_ENDPOINT_TYPE_INTERRUPT:
-                    dwc2_intr_urb_enqueue(bus, chan);
+                    dwc2_intr_urb_enqueue(bus, ch_num, urb);
                     break;
 
                 default:
@@ -1465,10 +1489,9 @@ static void dwc2_outchan_irq_handler(struct usbh_bus *bus, uint8_t ch_num)
                     urb->errorcode = 0;
                     dwc2_urb_waitup(urb);
                 }
-            } else if (USB_GET_ENDPOINT_TYPE(urb->ep->bmAttributes) == USB_ENDPOINT_TYPE_ISOCHRONOUS) {
             } else {
                 if (USB_GET_ENDPOINT_TYPE(chan->urb->ep->bmAttributes) == USB_ENDPOINT_TYPE_INTERRUPT && urb->transfer_buffer_length > 0) {
-                    dwc2_intr_urb_enqueue(bus, chan);
+                    dwc2_intr_urb_enqueue(bus, ch_num, urb);
                 } else if (chan->do_ssplit && urb->transfer_buffer_length > 0) {
                     dwc2_bulk_intr_urb_init(bus, ch_num, urb, urb->transfer_buffer + urb->actual_length, urb->transfer_buffer_length);
                 } else {
@@ -1495,7 +1518,7 @@ static void dwc2_outchan_irq_handler(struct usbh_bus *bus, uint8_t ch_num)
             if (USB_GET_ENDPOINT_TYPE(urb->ep->bmAttributes) == USB_ENDPOINT_TYPE_INTERRUPT) {
                 /* A missed periodic slot must not terminate interrupt polling. */
                 chan->do_csplit = 0;
-                dwc2_intr_urb_enqueue(bus, chan);
+                dwc2_intr_urb_enqueue(bus, ch_num, urb);
             } else {
                 urb->errorcode = -USB_ERR_IO;
                 dwc2_urb_waitup(urb);
@@ -1532,7 +1555,7 @@ static void dwc2_outchan_irq_handler(struct usbh_bus *bus, uint8_t ch_num)
                     dwc2_bulk_intr_urb_init(bus, ch_num, urb, urb->transfer_buffer + urb->actual_length, urb->transfer_buffer_length);
                     break;
                 case USB_ENDPOINT_TYPE_INTERRUPT:
-                    dwc2_intr_urb_enqueue(bus, chan);
+                    dwc2_intr_urb_enqueue(bus, ch_num, urb);
                     break;
 
                 default:
@@ -1570,15 +1593,16 @@ static void dwc2_sof_irq_handler(struct usbh_bus *bus)
 
     USB_OTG_GLB->GINTSTS = USB_OTG_GINTSTS_SOF;
     frame_number = usbh_get_frame_number(bus) & 0x3FFFU;
-    g_dwc2_hcd[bus->hcd.hcd_id].intr_frame = frame_number;
+    g_dwc2_hcd[bus->hcd.hcd_id].sof_frame = frame_number;
 
-    usb_dlist_for_each_safe(list, next, &g_dwc2_hcd[bus->hcd.hcd_id].intr_list) {
-        chan = usb_dlist_entry(list, struct dwc2_chan, list);
-        urb = chan->urb;
+    usb_dlist_for_each_safe(list, next, &g_dwc2_hcd[bus->hcd.hcd_id].intr_list)
+    {
+        urb = usb_dlist_entry(list, struct usbh_urb, list);
+        chan = (struct dwc2_chan *)urb->hcpriv;
         if (((frame_number - chan->start_frame) & 0x3FFFU) >= 0x2000U) {
             continue;
         }
-        /* Leave remaining polls queued if the ISR has crossed a frame. */
+        /* Leave remaining URBs queued if the ISR has crossed a frame. */
         if ((usbh_get_frame_number(bus) & 0x3FFFU) != frame_number) {
             break;
         }
@@ -1596,9 +1620,7 @@ static void dwc2_sof_irq_handler(struct usbh_bus *bus)
         dwc2_bulk_intr_urb_init(bus, chan->chidx, urb, urb->transfer_buffer + urb->actual_length, urb->transfer_buffer_length);
     }
 
-    if (usb_dlist_isempty(&g_dwc2_hcd[bus->hcd.hcd_id].intr_list)) {
-        USB_OTG_GLB->GINTMSK &= ~USB_OTG_GINTMSK_SOFM;
-    }
+    dwc2_sof_disable_if_idle(bus);
 }
 
 static void dwc2_port_irq_handler(struct usbh_bus *bus)
